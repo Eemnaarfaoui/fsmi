@@ -1,0 +1,15 @@
+# Deployment secrets
+.env
+
+# Database dumps — can be gigabytes and contain the full warehouse.
+db/dumps/*
+!db/dumps/.gitkeep
+!db/dumps/README.md
+
+# fs_market_intelligence_/ and Market-intelligence/ are git SUBMODULES — they
+# keep their own history and remotes, and this repo records which commit of each
+# belongs to a given deployment. Do not ignore them: that would break the link.
+# Their own .gitignore files handle their build artefacts.
+
+# Bind-mounted pipeline artefacts, created by the ingestion container at runtime.
+/ingestion/

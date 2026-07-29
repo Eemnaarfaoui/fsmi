@@ -1,0 +1,158 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# FS Market Intelligence — full platform.
+#
+#   postgres   the shared warehouse (both layers read/write the same database)
+#   ingestion  scraping / OCR / extraction / alembic / dbt + Streamlit dashboard
+#   backend    FastAPI read API
+#   frontend   React SPA served by nginx, proxying /api → backend
+#
+# Copy .env.example to .env, then:  docker compose up -d --build
+# ─────────────────────────────────────────────────────────────────────────────
+name: fs-market-intel
+
+services:
+  # ── Warehouse ──────────────────────────────────────────────────────────────
+  postgres:
+    # Must be >= the PostgreSQL that produced db/dumps/*.dump. The dev machine
+    # runs 17, and a v17 dump cannot be read by v16's pg_restore.
+    image: postgres:17
+    container_name: fsmi-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in .env}
+      POSTGRES_DB: ${DB_NAME:-fs_market_intelligence}
+      # Both layers hold French/Arabic text.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+      # false → ignore db/dumps/ and start empty (fresh-pipeline testing).
+      RESTORE_DUMPS: ${RESTORE_DUMPS:-true}
+    ports:
+      # Host port only for psql/pgAdmin from outside. Defaults to 5434 so it
+      # does not collide with a Postgres already listening on 5433.
+      - "${POSTGRES_HOST_PORT:-5434}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Runs ONCE, on an empty pgdata volume: restores db/dumps/*.dump|*.sql.
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+      - ./db/dumps:/dumps:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-fs_market_intelligence}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Ingestion layer (fs_market_intelligence_) ──────────────────────────────
+  ingestion:
+    build:
+      context: ./fs_market_intelligence_
+      args:
+        # true → adds torch + docling for `extract-cli docling-export` (+~3 GB)
+        WITH_DOCLING: ${WITH_DOCLING:-false}
+        # true → skips paddle/selenium/playwright, which no code path imports
+        SLIM_DEPS: ${SLIM_DEPS:-true}
+    image: fsmi-ingestion:latest
+    container_name: fsmi-ingestion
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-fs_market_intelligence}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD}
+      NANONETS_API_KEY: ${NANONETS_API_KEY:-}
+      OCR_LANG: ${OCR_LANG:-fra+ara}
+      SCRAPER_DELAY_SECONDS: ${SCRAPER_DELAY_SECONDS:-2}
+    volumes:
+      # Scraped PDFs and generated artefacts live on the host, not in the image
+      # or a container layer — ~2 GB and they must survive rebuilds.
+      - ./fs_market_intelligence_/data:/app/data
+      - ./fs_market_intelligence_/output:/app/output
+      - ./fs_market_intelligence_/output_docling:/app/output_docling
+      - ./fs_market_intelligence_/output_ftusa:/app/output_ftusa
+      - ./fs_market_intelligence_/cga_output:/app/cga_output
+      - ./fs_market_intelligence_/logs:/app/logs
+      # Docling/HuggingFace model downloads (only used when WITH_DOCLING=true) —
+      # a volume so they are fetched once, not on every container restart.
+      - model_cache:/root/.cache
+    ports:
+      - "${STREAMLIT_HOST_PORT:-8501}:8501"
+
+  # ── Consumption layer — API ────────────────────────────────────────────────
+  backend:
+    build: ./Market-intelligence/backend
+    image: fsmi-backend:latest
+    container_name: fsmi-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-fs_market_intelligence}
+      # database.py falls back to the literal "FS B" when unset, which does not
+      # exist here — point the banks endpoints at the same database.
+      DB_BANKS_NAME: ${DB_BANKS_NAME:-${DB_NAME:-fs_market_intelligence}}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD}
+      # Optional: without it, narratives use the free rule-based FR templates.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - narrative_cache:/app/narrative_cache
+    ports:
+      # Exposed for /docs and direct curl; the SPA reaches it through nginx.
+      - "${BACKEND_HOST_PORT:-8000}:8000"
+
+  # ── Consumption layer — SPA ────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./Market-intelligence/fsmi
+      args:
+        VITE_API_BASE_URL: /api
+        VITE_USE_MOCKS: "false"
+    image: fsmi-frontend:latest
+    container_name: fsmi-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_HOST_PORT:-8080}:80"
+
+  # ── Database browser ───────────────────────────────────────────────────────
+  # Starts with the rest of the stack and comes back on reboot. If this ever
+  # runs on a machine reachable from the internet, either bind it to the host
+  # only (127.0.0.1:5050:80) or turn on real logins — see the note below.
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: fsmi-pgadmin
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Must not use a reserved TLD (.local, .localhost, .invalid): pgAdmin
+      # validates this address at startup and crash-loops if it fails.
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@fsmi.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
+      # Desktop mode: no login screen. Convenient on a trusted LAN, but it
+      # means anyone who can reach port 5050 gets the database browser. Set
+      # both of these to "True" to require the PGADMIN_EMAIL/PASSWORD login.
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+      PGADMIN_LISTEN_PORT: 80
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      # Pre-registers the warehouse so there is nothing to configure by hand.
+      - ./db/pgadmin/servers.json:/pgadmin4/servers.json:ro
+    ports:
+      - "${PGADMIN_HOST_PORT:-5050}:80"
+
+volumes:
+  pgdata:
+  narrative_cache:
+  model_cache:
+  pgadmin_data:

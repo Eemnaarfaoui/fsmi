@@ -1,0 +1,6 @@
+[submodule "fs_market_intelligence_"]
+	path = fs_market_intelligence_
+	url = https://github.com/Eemnaarfaoui/FS_MARKET_INTELLIGENCE___.git
+[submodule "Market-intelligence"]
+	path = Market-intelligence
+	url = https://github.com/Iamghaith321/Market-intelligence.git
