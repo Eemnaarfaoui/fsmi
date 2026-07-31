@@ -1,10 +1,7 @@
 # Deployment secrets
-.env
+
 
 # Database dumps — can be gigabytes and contain the full warehouse.
-db/dumps/*
-!db/dumps/.gitkeep
-!db/dumps/README.md
 
 # fs_market_intelligence_/ and Market-intelligence/ are git SUBMODULES — they
 # keep their own history and remotes, and this repo records which commit of each
